@@ -92,7 +92,11 @@ async def test_security_headers_present(client: AsyncClient):
 async def test_hsts_only_in_production(
     client: AsyncClient, env_settings, monkeypatch: pytest.MonkeyPatch
 ):
-    env_settings(ENVIRONMENT="production", HSTS_MAX_AGE_SECONDS="31536000")
+    env_settings(
+        ENVIRONMENT="production",
+        HSTS_MAX_AGE_SECONDS="31536000",
+        JWT_SECRET_KEY=STRONG_SECRET,
+    )
     resp = await client.get("/health")
     assert resp.headers["strict-transport-security"] == (
         "max-age=31536000; includeSubDomains"
