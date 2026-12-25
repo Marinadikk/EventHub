@@ -13,7 +13,14 @@ from app.core.config import get_settings
 from app.db.base import Base
 
 # Import all models so Alembic can detect them for autogenerate.
-from app.models import booking, booking_status_history, category, event, user  # noqa: F401
+from app.models import (  # noqa: F401
+    booking,
+    booking_status_history,
+    category,
+    event,
+    idempotency_key,
+    user,
+)
 
 config = context.config
 

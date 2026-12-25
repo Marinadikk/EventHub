@@ -91,7 +91,7 @@ comparison, not per-booking delayed tasks.
 
 - Each booking stores `expires_at = created_at + 15 min`.
 - The sweep selects `status = 'pending' AND expires_at <= now()`, expires
-  each booking through the same `transition_booking` service used by the
+  each booking through the same booking service functions used by the
   API.
 - **Late task tolerance:** because expiry is derived from stored state,
   not from a timer firing, downtime only delays expiry — it cannot lose it.
@@ -136,7 +136,77 @@ Rejected alternatives:
 - **Pagination** (`limit`/`offset`) on all list endpoints; cursor
   pagination can be added later if needed.
 
-## 6. Deliberately deferred
+## 6. Idempotency for booking creation (Phase 6)
+
+`POST /bookings` accepts an optional `Idempotency-Key` header, stored in
+the `idempotency_keys` table with `UNIQUE(user_id, operation, key)`.
+
+- The record (request fingerprint + serialized response) is inserted in
+  the **same transaction** as the booking, event decrement and history
+  row. A replay therefore can never observe a booking without its
+  idempotency record.
+- Concurrent same-key requests serialize on the unique constraint: the
+  loser gets `IntegrityError` on commit, rolls back (booking + decrement
+  undone), then replays the winner's stored response.
+- Same key + different payload is detected via a SHA-256 fingerprint of
+  the canonical request → `409`.
+- Retention: `expires_at = created_at + IDEMPOTENCY_KEY_TTL_HOURS`
+  (default 24h); expired keys are overwritten on reuse. Only successful
+  (2xx) responses are stored.
+
+Rejected alternative: client-generated booking UUIDs as idempotency keys
+— rejected because it couples the API contract to client UUID generation
+and doesn't cover non-UUID payloads cleanly.
+
+## 7. Admin safety rules (Phase 6)
+
+- All `/admin/*` endpoints require the `ADMIN` role via `require_roles`.
+- `PATCH /admin/users/{id}/role` refuses self-changes and demotion of the
+  last active admin (both → `409`), preventing administrative lockout.
+- Role changes do not touch `is_active`; deactivated users cannot
+  authenticate regardless of role.
+
+## 8. Security hardening decisions (Phase 7)
+
+- **Rate limiting**: Redis fixed-window counters (`INCR` + `EXPIRE`)
+  rather than sliding windows — simpler and sufficient for auth/booking
+  abuse control. Keys contain only scope + bucketed identity (IP or user
+  id), never tokens or emails. Fail-open is the default so a Redis outage
+  cannot lock users out of login/booking; `RATE_LIMIT_FAIL_OPEN=false`
+  opts into fail-closed 503s. `X-Forwarded-For` is ignored unless
+  `TRUST_PROXY_HEADERS=true` because clients can spoof it.
+- **HSTS**: emitted only when `ENVIRONMENT=production` **and**
+  `HSTS_MAX_AGE_SECONDS > 0` — never on local HTTP.
+- **CSP**: deliberately not set. The API returns JSON only; the single
+  HTML surface is FastAPI's Swagger UI which needs its own inline
+  assets, and a restrictive CSP would break it without protecting the
+  JSON API.
+- **JWT algorithm allowlist**: `JWT_ALGORITHM` is validated against
+  HS256/384/512 at startup so `none` or asymmetric-confusion values
+  cannot be configured.
+- **Production guard**: `Settings` raises at startup when
+  `ENVIRONMENT=production` with a placeholder/short JWT secret or
+  `DEBUG=true`.
+- **Error sanitization**: the 422 handler strips `input`/`ctx.input`
+  from Pydantic errors so submitted secrets are not echoed; a catch-all
+  handler returns a generic 500.
+- **Body-size enforcement**: `MaxRequestBodyMiddleware` is pure ASGI and
+  buffers request bodies up to the limit before dispatch, covering both
+  `Content-Length` and chunked transfer encoding (and dishonest
+  Content-Length values). Safe because no endpoint streams request
+  bodies; memory is capped at the configured limit.
+- **Event mutation locking**: `PATCH`, `DELETE` and publish/unpublish
+  all take `SELECT ... FOR UPDATE` on the event row, the same lock used
+  by booking creation — so deletes cannot race an in-flight booking
+  (previously a delete could hit an FK violation → 500) and status flips
+  serialize with reservations.
+- **Last-admin protection**: the active-admin count is taken with
+  `FOR UPDATE` row locks so two concurrent demotions cannot both pass
+  the `count > 1` check and leave zero admins.
+- **Refresh tokens remain stateless** (see §9 deferred items): no
+  revocation or reuse detection — documented limitation.
+
+## 9. Deliberately deferred
 
 - Payments — bookings are reservation-only in this phase.
 - Refunds, booking transfers, waitlists, seating maps.

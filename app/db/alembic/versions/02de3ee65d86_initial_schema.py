@@ -110,4 +110,9 @@ def downgrade() -> None:
     op.drop_index(op.f('ix_users_email'), table_name='users')
     op.drop_table('users')
     op.drop_table('categories')
+    # Enum types are not dropped with their tables; without this a
+    # downgrade -> upgrade cycle fails on CREATE TYPE.
+    op.execute("DROP TYPE IF EXISTS booking_status")
+    op.execute("DROP TYPE IF EXISTS event_status")
+    op.execute("DROP TYPE IF EXISTS user_role")
     # ### end Alembic commands ###

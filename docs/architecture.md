@@ -38,12 +38,17 @@ Cross-cutting concerns live in:
 
 ## Request flow
 
+0. Middleware: CORS (if configured) → security headers → request body
+   size limit → routing.
 1. Router receives the request and validates input via Pydantic schemas.
 2. Dependencies resolve the DB session and the authenticated user from the
    JWT. The user ID always comes from the token — never from the request body.
+   Sensitive endpoints additionally pass through Redis rate-limit
+   dependencies before reaching the handler.
 3. The service executes the business rule inside a single DB transaction.
    Concurrency-sensitive operations use `SELECT ... FOR UPDATE`.
-4. The router returns a Pydantic response model.
+4. The router returns a Pydantic response model; middleware adds security
+   headers on the way out.
 
 ## Background processing
 
@@ -72,7 +77,8 @@ eventhub/
 │   ├── schemas/         # Pydantic DTOs
 │   ├── services/        # business logic & transactions
 │   ├── routers/         # HTTP endpoints
-│   ├── dependencies/    # auth & DB dependencies
+│   ├── dependencies/    # auth, DB & rate-limit dependencies
+│   ├── middleware/      # security headers, request body limit
 │   ├── tasks/           # Celery app, beat schedule, booking_tasks
 │   ├── utils/           # security helpers
 │   └── main.py

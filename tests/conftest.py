@@ -21,6 +21,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.base import Base
 from app.db.session import get_db
+from app.dependencies import rate_limit as rate_limit_module
+from app.dependencies.rate_limit import RateLimiter
 from app.main import app
 
 TEST_DATABASE_URL = os.environ.get(
@@ -66,6 +68,35 @@ async def client(db: Session) -> Iterator[AsyncClient]:
             yield c
     finally:
         app.dependency_overrides.clear()
+
+
+class _FakeRedis:
+    """In-memory stand-in for the Redis commands used by RateLimiter."""
+
+    def __init__(self) -> None:
+        self.counts: dict[str, int] = {}
+
+    def incr(self, key: str) -> int:
+        self.counts[key] = self.counts.get(key, 0) + 1
+        return self.counts[key]
+
+    def expire(self, key: str, seconds: int) -> bool:
+        return True
+
+    def clear(self) -> None:
+        self.counts.clear()
+
+
+@pytest.fixture(autouse=True)
+def fake_rate_limiter(monkeypatch: pytest.MonkeyPatch) -> Iterator[_FakeRedis]:
+    """Route all rate limiting through an in-memory fake, reset per test."""
+    fake = _FakeRedis()
+    limiter = RateLimiter(fake, fail_open=True)
+    monkeypatch.setattr(
+        rate_limit_module, "get_rate_limiter", lambda: limiter
+    )
+    yield fake
+    fake.clear()
 
 
 @pytest.fixture

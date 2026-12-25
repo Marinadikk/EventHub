@@ -37,7 +37,3 @@ class InsufficientTicketsError(ConflictError):
 
 class BookingStateError(ConflictError):
     detail = "Invalid booking state transition"
-
-
-class EventNotBookableError(ConflictError):
-    detail = "Event cannot be booked"

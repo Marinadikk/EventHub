@@ -5,8 +5,13 @@ endpoints use `Authorization: Bearer <access_token>`.
 
 ## Conventions
 
-- Validation errors → `422` with FastAPI's default error body.
-- Domain errors → `400`/`403`/`404`/`409` with `{"detail": "..."}`.
+- Validation errors → `422` with `{"detail": [...]}` (submitted input
+  values are stripped from error details).
+- Domain errors → `400`/`403`/`404`/`409`/`413`/`429`/`500` with
+  `{"detail": "..."}`; unhandled errors return a generic 500.
+- `POST /auth/register`, `/auth/login`, `/auth/refresh` are rate limited
+  per client IP and `POST /bookings` per user; exceeding the limit →
+  `429` with a `Retry-After` header (see README "Security").
 - List endpoints support `limit`/`offset` pagination (defaults 20/0, max 100).
 - IDs are UUIDs. Timestamps are ISO 8601 with timezone.
 
@@ -78,25 +83,30 @@ token or non-access token type; `403` deactivated account.
 
 ## Events
 
-### `GET /events`
+### `GET /events` — implemented
 
-Public. Lists published events only.
+Public. Lists **published** events only.
 
-Query params: `category_id`, `city`, `starts_after`, `starts_before`,
-`limit`, `offset`.
+Query params: `q` (case-insensitive search over title and description),
+`category_id`, `city` (case-insensitive substring), `starts_after`,
+`starts_before` (ISO 8601, applied to `starts_at`), `limit` (1–100,
+default 20), `offset` (default 0).
 
-Response `200`: paginated list of `EventOut` (see schema below). Summary
-card fields only — no description body in list views.
+Response `200`: `EventListItem[]` ordered by `starts_at` ascending with
+`id` as tiebreaker (stable pagination). List items omit `description`.
 
-### `GET /events/{id}`
+### `GET /events/{id}` — implemented
 
-Public for `published` events. Drafts/cancelled events are visible only to
-their organizer or an admin (`403` otherwise). Response: full `EventOut`
-plus `available_tickets` and `status`.
+Public for `published` events. Draft/cancelled events are visible only to
+their organizer or an admin (`403` otherwise, including for anonymous
+callers). Response: full `EventOut` including `available_tickets`,
+`status`, `category`, and `organizer` (`{id, full_name}`).
 
-### `POST /events`
+### `POST /events` — implemented
 
-Organizer or admin. Request:
+Roles: `organizer`, `admin` (`USER` → `403`, anonymous → `401`).
+
+Request:
 
 ```json
 {
@@ -111,30 +121,50 @@ Organizer or admin. Request:
 }
 ```
 
-`available_tickets` is **not** client-supplied — it is initialized to
-`ticket_capacity` server-side. Response `201`: `EventOut` with
-`status = "draft"`.
+Validation (Pydantic + service):
 
-### `PATCH /events/{id}`
+- `title`/`venue`/`city`: 1–255/255/120 chars; `description`: non-empty.
+- `starts_at`/`ends_at` must be **timezone-aware** (naive → `422`) and
+  `ends_at > starts_at` (`422` on create).
+- `ticket_capacity` must be a positive integer.
+- `category_id`, if given, must reference an existing category → `404`.
+- `available_tickets` and `organizer_id` are **never** client-supplied:
+  availability is initialized to `ticket_capacity`, ownership is taken
+  from the JWT user.
 
-Organizer (own events only) or admin. Partial update of the same fields.
-`ticket_capacity` may be changed; `available_tickets` is adjusted
-server-side so the invariant `available <= capacity` is preserved
-(reducing capacity below already-sold tickets → `409`).
-Cancelled events are immutable → `409`.
+Response `201`: `EventOut` with `status = "draft"`.
 
-### `DELETE /events/{id}`
+### `PATCH /events/{id}` — implemented
 
-Organizer (own events only) or admin. Soft approach for Phase 2: deletion
-is allowed only for events with **zero bookings** (hard delete); otherwise
-`409` — the organizer should cancel the event instead. (Final policy
-confirmed in implementation phase.)
+Roles: `organizer` (own events only), `admin` (any event). Partial update
+of the same fields. Rules:
 
-### `POST /events/{id}/publish`
+- Merged `ends_at > starts_at` is re-validated → `409` on violation.
+- Reducing `ticket_capacity` below already-sold tickets
+  (`capacity - available_tickets`) → `409`; otherwise `available_tickets`
+  is adjusted to `new_capacity - sold` so the DB CHECK constraints hold.
+- Cancelled events are immutable → `409`.
+- Unknown `category_id` → `404`.
 
-Organizer (own events only) or admin. Transitions `draft → published`.
-Validation: `ends_at > starts_at`, capacity > 0. Already-published → `409`;
-cancelled events cannot be published → `409`.
+### `DELETE /events/{id}` — implemented
+
+Roles: `organizer` (own), `admin`. Hard delete, allowed only while the
+event has **zero bookings** → `409` otherwise (unpublish instead).
+Returns `204`.
+
+### `POST /events/{id}/publish` — implemented
+
+Roles: `organizer` (own), `admin`. `draft → published`; already published
+→ `409`; cancelled → `409`.
+
+### `POST /events/{id}/unpublish` — implemented (added in Phase 3)
+
+Roles: `organizer` (own), `admin`. `published → draft` (back to
+unpublished). Already draft → `409`; cancelled → `409`.
+
+Note: there is currently no endpoint that transitions an event to
+`cancelled`; the status exists in the schema for future use (e.g. admin
+event cancellation). Unpublish covers the "take offline" requirement.
 
 `EventOut` schema (abridged):
 
@@ -157,57 +187,97 @@ cancelled events cannot be published → `409`.
 
 ## Bookings
 
-### `POST /bookings`
+### `POST /bookings` — implemented (Phase 4, idempotency added Phase 6)
 
-Authenticated user. Request:
+Any authenticated user (`USER`, `ORGANIZER`, `ADMIN` — all roles may
+book). Request:
 
 ```json
 { "event_id": "uuid", "quantity": 2 }
 ```
+
+Optional header: `Idempotency-Key: <client-generated string>` (max 255
+chars). See "Idempotency" below.
 
 Response `201`:
 
 ```json
 {
   "id": "uuid",
-  "event_id": "uuid",
+  "event": {"id": "uuid", "title": "...", "starts_at": "..."},
   "quantity": 2,
   "status": "pending",
   "expires_at": "2026-12-25T21:00:00Z",
+  "confirmed_at": null,
   "created_at": "..."
 }
 ```
 
-Business rules enforced server-side:
+Business rules enforced server-side (single transaction, event row locked
+`FOR UPDATE`):
 
-- Event must be `published` → else `409`.
-- `quantity` positive integer → `422` / DB CHECK.
-- Atomic availability check under `SELECT ... FOR UPDATE`; insufficient
-  tickets → `409`.
-- `user_id` always from JWT; any client-supplied user field is ignored.
+- Event must exist → `404`; must be `published` → `409`; must not have
+  started (`starts_at > now`) → `409`.
+- `quantity` positive integer → `422`; `quantity <= available_tickets`
+  checked **under the row lock** → `409`.
+- `expires_at = now + BOOKING_EXPIRATION_MINUTES` (default 15 min).
+- `user_id` always from JWT; client-supplied `user_id` is ignored.
+- Creates booking (`PENDING`) + decrements `available_tickets` + writes
+  initial `booking_status_history` row atomically; any failure rolls back
+  everything.
 
-### `GET /bookings/my`
+### `GET /bookings/my` — implemented
 
-Authenticated user. The caller's own bookings, newest first. Query:
-`status`, `limit`, `offset`. Response: list of `BookingOut`.
+Authenticated. Caller's own bookings, newest first (`created_at` desc,
+`id` tiebreaker). Query: `status`, `limit` (1–100, default 20), `offset`.
+Response: `BookingOut[]`.
 
-### `GET /bookings/{id}`
+### `GET /bookings/{id}` — implemented
 
-Authenticated. Returns the booking if the caller is the owner, the event's
-organizer, or an admin; otherwise `404` (not `403` — avoid leaking the
-existence of other users' bookings).
+Authenticated. Visible to the booking owner, the event's organizer, or an
+admin; everyone else gets `404` (existence is not leaked). `404` for
+nonexistent bookings.
 
-### `POST /bookings/{id}/confirm`
+### `POST /bookings/{id}/confirm` — implemented (Phase 5)
 
-Owner only. `pending → confirmed`, only before `expires_at`.
-Errors: `404` not owner, `409` already terminal or past expiry.
+Owner only (`user_id` must match the JWT user; others → `404`).
+`pending → confirmed`, only while `now() < expires_at` — an overdue
+pending booking is rejected with `409` even if the expiration sweep has
+not run yet. Sets `confirmed_at`. Does **not** change
+`events.available_tickets` (tickets were reserved at creation).
+Errors: `404` not owner / nonexistent, `409` not pending or expired.
 
-### `POST /bookings/{id}/cancel`
+### `POST /bookings/{id}/cancel` — implemented (Phase 5)
 
-Owner only. `pending → cancelled`; releases tickets atomically.
-Errors: `404` not owner, `409` booking not pending.
+Owner only. `pending → cancelled`; releases `quantity` tickets back to
+`events.available_tickets` in the same transaction. Works even on overdue
+pending bookings (a late sweep does not block user cancellation).
+Errors: `404` not owner / nonexistent, `409` booking not pending.
 
-`BookingOut` schema (abridged):
+## Idempotency — implemented (Phase 6)
+
+`POST /bookings` accepts an optional `Idempotency-Key` header. Semantics:
+
+- Keys are scoped to `(user_id, operation="create_booking", key)` — the
+  same key string is independent per user and per operation.
+- First request with a key executes normally; the response (status +
+  body) is stored in `idempotency_keys` **in the same transaction** as
+  the booking, so a replay can never see a booking without its record.
+- Repeating the same key with the same payload returns the stored
+  response verbatim (same booking id, `201`) without decrementing
+  inventory again — even if the booking's status has since changed.
+- Same key + different payload → `409`.
+- Concurrent requests with the same key: the `UNIQUE(user_id, operation,
+  key)` constraint serializes them; the loser rolls back its booking and
+  inventory decrement, then replays the winner's stored response.
+- Retention: records carry `expires_at = created_at +
+  IDEMPOTENCY_KEY_TTL_HOURS` (default 24h). Expired records are treated as
+  absent and overwritten on next use; a periodic cleanup job can be added
+  later without schema changes.
+- Only successful creations are stored — validation/business failures are
+  not replayed (a corrected retry executes normally).
+
+`BookingOut` schema (implemented):
 
 ```json
 {
@@ -221,37 +291,75 @@ Errors: `404` not owner, `409` booking not pending.
 }
 ```
 
+## Categories — implemented (Phase 3 addition)
+
+The original spec referenced categories but defined no endpoints; the
+minimal surface needed by events was added.
+
+### `GET /categories`
+
+Public. Returns all categories ordered by name: `{id, name, slug,
+description}`.
+
+### `POST /categories`
+
+Admin only (`organizer`/`user` → `403`, anonymous → `401`). Request:
+`{"name", "description"?}`. The `slug` is generated server-side from the
+name (ASCII slugify). Duplicate slug → `409`. Response `201`:
+`CategoryOut`.
+
 ## Organizer
 
-### `GET /organizer/events`
+### `GET /organizer/events` — implemented
 
-Organizer or admin. Lists events where `organizer_id` = caller (admins see
-all events with an optional `organizer_id` filter). Same `EventOut` shape.
+Roles: `organizer`, `admin`. Organizers see only their own events in all
+statuses (draft/published). Admins see all events, optionally filtered by
+`organizer_id` and `status`. Query: `organizer_id` (admin only), `status`,
+`limit`, `offset`. Response: `EventListItem[]` ordered by `created_at`
+descending.
 
-### `GET /organizer/events/{id}/bookings`
+### `GET /organizer/events/{id}/bookings` — implemented (Phase 6)
 
-Organizer (own events only) or admin. Lists bookings for the event with
-user info (`user.email`, `user.full_name`), quantity, status, timestamps.
-Pagination supported. `404` if the event doesn't exist; `403` if it belongs
-to another organizer.
+Roles: `organizer` (own events only), `admin` (any event). Lists bookings
+for the event as `BookingWithUserOut[]` — booking fields plus
+`user: {id, full_name, email}`. Query: `status`, `limit` (1–100, default
+20), `offset`. Ordered by `created_at` desc, `id` asc. `404` if the event
+doesn't exist; `403` if it belongs to another organizer; `401`
+unauthenticated; `403` for `USER` role.
 
-## Admin
+## Admin — implemented (Phase 6)
+
+All endpoints require `ADMIN` (`USER`/`ORGANIZER` → `403`, anonymous →
+`401`). Responses never include `password_hash` or tokens.
 
 ### `GET /admin/users`
 
-Admin only. Paginated user list (`id`, `email`, `full_name`, `role`,
-`is_active`, `created_at`). Query: `role`, `is_active`, `limit`, `offset`.
+Paginated user list. Query: `role`, `is_active`, `limit`, `offset`.
+Ordered by `created_at` desc.
 
-### `GET /admin/bookings`
+### `GET /admin/users/{id}`
 
-Admin only. Paginated booking list across all users/events with filters
-`status`, `event_id`, `user_id`.
+Single user detail (`UserOut`). `404` if nonexistent.
 
 ### `PATCH /admin/users/{id}/role`
 
-Admin only. Request: `{"role": "organizer"}`. Self-demotion protection:
-an admin cannot change their own role → `409`. Cannot modify a nonexistent
-user → `404`.
+Request: `{"role": "user"|"organizer"|"admin"}`. Guards:
+
+- Self-change → `409` (an admin cannot change their own role).
+- Demoting the last active admin → `409`.
+- Nonexistent user → `404`.
+- Role changes apply to deactivated users as well; deactivation always
+  blocks authentication regardless of role.
+
+### `GET /admin/bookings`
+
+Paginated booking list across all users/events as
+`BookingWithUserOut[]`. Query: `status`, `event_id`, `user_id`, `limit`,
+`offset`.
+
+### `GET /admin/bookings/{id}`
+
+Single booking detail (`BookingWithUserOut`). `404` if nonexistent.
 
 ## Endpoint summary
 
@@ -267,6 +375,9 @@ user → `404`.
 | PATCH  | /events/{id}                        | Bearer        | owner, admin     |
 | DELETE | /events/{id}                        | Bearer        | owner, admin     |
 | POST   | /events/{id}/publish                | Bearer        | owner, admin     |
+| POST   | /events/{id}/unpublish              | Bearer        | owner, admin     |
+| GET    | /categories                         | —             | public           |
+| POST   | /categories                         | Bearer        | admin            |
 | POST   | /bookings                           | Bearer        | user+            |
 | GET    | /bookings/my                        | Bearer        | user+            |
 | GET    | /bookings/{id}                      | Bearer        | owner/org/admin  |
@@ -275,5 +386,7 @@ user → `404`.
 | GET    | /organizer/events                   | Bearer        | organizer, admin |
 | GET    | /organizer/events/{id}/bookings     | Bearer        | owner, admin     |
 | GET    | /admin/users                        | Bearer        | admin            |
-| GET    | /admin/bookings                     | Bearer        | admin            |
+| GET    | /admin/users/{id}                   | Bearer        | admin            |
 | PATCH  | /admin/users/{id}/role              | Bearer        | admin            |
+| GET    | /admin/bookings                     | Bearer        | admin            |
+| GET    | /admin/bookings/{id}                | Bearer        | admin            |
