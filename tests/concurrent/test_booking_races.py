@@ -408,6 +408,12 @@ async def test_confirm_expired_booking_always_rejected(env, conv_client):
     )
     assert confirm_resp.status_code == 409
 
+    # The concurrent sweep may have skipped the booking while confirm held
+    # its row lock (SKIP LOCKED by design); the next sweep expires it.
+    for _ in range(3):
+        if await asyncio.to_thread(run_sweep):
+            break
+
     s = TestingSessionLocal()
     assert s.get(Booking, booking["id"]).status == BookingStatus.EXPIRED
     assert s.get(Event, env["event"].id).available_tickets == 5
